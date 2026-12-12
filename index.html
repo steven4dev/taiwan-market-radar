@@ -84,7 +84,7 @@
     // ==========================================
 
     // 版本編號：v 日期.當日第幾次發佈。每次修改 index.html 並推上線前請遞增（日期變更時從 .01 重算）
-    const APP_VERSION = 'v 20261123.02';
+    const APP_VERSION = 'v 20261212.01';
 
     const MODULE_CONFIG = {
       M1: { weight: 0.16, title: '多空分水嶺',   icon: 'Milestone' },
@@ -1163,24 +1163,38 @@
       );
     };
 
-    // M13 回測核心：金叉買進、死叉賣出（空手才買、持有才賣；以當日還原收盤價進出）。
-    // t＝各列時間戳；ms／ml＝短／長均線；px＝標的價格（可含 null）；warm＝均線成形後才開始計。
-    // 回傳 trades 與逐列權益曲線 eq（含持有中的未實現損益），供統計與最大回撤使用。
-    const simulateTiming = (t, ms, ml, px, warm) => {
+    // M13 成交價：外資持股比重為盤後公布，訊號日當天無法成交，一律在「訊號日的下一個交易日」以開盤價（還原價）進出。
+    // dates＝各列日期（持股比重的日期）；arows＝標的 [date, o, h, l, c]。回傳每列的 { p, d }（無下一個交易日時為 null）。
+    // 開盤價缺漏（≤0，例如 00685L 掛牌初期）時改用當日收盤價。
+    const nextOpenFills = (dates, arows) => {
+      const ad = arows.map(x => x[0]);
+      return dates.map(ds => {
+        let lo = 0, hi = ad.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (ad[mid] <= ds) lo = mid + 1; else hi = mid; }
+        if (lo >= ad.length) return null;
+        const r = arows[lo];
+        return { p: r[1] > 0 ? r[1] : r[4], d: r[0] };
+      });
+    };
+    // M13 回測核心：金叉買進、死叉賣出（空手才買、持有才賣；訊號日的下一個交易日開盤價進出，見 nextOpenFills）。
+    // t＝各列時間戳；ms／ml＝短／長均線；px＝標的收盤價（可含 null，用於逐列權益）；warm＝均線成形後才開始計；fills＝nextOpenFills 結果。
+    // 最新一列出現訊號、但下一個交易日尚未到來時不成交（維持原狀態）。
+    // 回傳 trades（i0／i1＝訊號列，p0／p1＝成交價）與逐列權益曲線 eq（含持有中的未實現損益），供統計與最大回撤使用。
+    const simulateTiming = (t, ms, ml, px, warm, fills) => {
       const trades = [], eq = new Array(t.length).fill(1);
       let hold = null, entry = null, prod = 1, lastPx = null;
       for (let i = 0; i < t.length; i++) {
         const p = px[i];
         if (p != null) lastPx = p;
-        if (i > 0 && t[i - 1] >= warm && p != null) {
-          const a = ms[i - 1] - ml[i - 1], b = ms[i] - ml[i];
-          if (a <= 0 && b > 0 && hold == null) { hold = i; entry = p; }
+        eq[i] = prod * (hold != null && lastPx != null ? lastPx / entry : 1);   // 訊號日收盤時仍是原部位
+        if (i > 0 && t[i - 1] >= warm && p != null && fills[i]) {
+          const a = ms[i - 1] - ml[i - 1], b = ms[i] - ml[i], f = fills[i].p;
+          if (a <= 0 && b > 0 && hold == null) { hold = i; entry = f; }
           else if (a >= 0 && b < 0 && hold != null) {
-            trades.push({ i0: hold, i1: i, open: false, p0: entry, p1: p, ret: (p / entry - 1) * 100 });
-            prod *= p / entry; hold = null; entry = null;
+            trades.push({ i0: hold, i1: i, open: false, p0: entry, p1: f, ret: (f / entry - 1) * 100 });
+            prod *= f / entry; hold = null; entry = null;
           }
         }
-        eq[i] = prod * (hold != null && lastPx != null ? lastPx / entry : 1);
       }
       if (hold != null && lastPx != null) trades.push({ i0: hold, i1: t.length - 1, open: true, p0: entry, p1: lastPx, ret: (lastPx / entry - 1) * 100 });
       return { trades, eq };
@@ -1279,23 +1293,28 @@
         });
         return rows.map((d, i) => ({ ...d, ms: ms[i], ml: ml[i], price: px[i] }));
       }, [rows, MA_S, MA_L, arows]);
-      const trades = useMemo(() => {
+      // 與 simulateTiming 同一套規則：訊號日的下一個交易日開盤價進出。pending＝最新一列的訊號，下一個交易日才成交
+      const { trades, pending } = useMemo(() => {
         const t = withMa.map(d => Date.parse(d.date));
+        const fills = arows ? nextOpenFills(withMa.map(d => d.date), arows) : withMa.map(() => null);
         const warm = t[0] + MA_L * DAY;
         const out = [];
-        let hold = null;
+        let hold = null, pend = null;
         for (let i = 1; i < withMa.length; i++) {
           if (t[i - 1] < warm || withMa[i].price == null) continue;
           const a = withMa[i - 1].ms - withMa[i - 1].ml, b = withMa[i].ms - withMa[i].ml;
-          if (a <= 0 && b > 0 && hold == null) hold = i;
-          else if (a >= 0 && b < 0 && hold != null) { out.push({ i0: hold, i1: i, open: false }); hold = null; }
+          const gold = a <= 0 && b > 0 && hold == null, dead = a >= 0 && b < 0 && hold != null;
+          if (!gold && !dead) continue;
+          if (!fills[i]) { pend = { buy: gold, date: withMa[i].date }; continue; }
+          if (gold) hold = { i, f: fills[i] };
+          else { out.push({ i0: hold.i, i1: i, f0: hold.f, f1: fills[i], open: false }); hold = null; }
         }
-        if (hold != null) out.push({ i0: hold, i1: withMa.length - 1, open: true });
-        return out.map(x => {
-          const p0 = withMa[x.i0].price, p1 = withMa[x.i1].price;
-          return { ...x, p0, p1, ret: (p1 / p0 - 1) * 100, d0: withMa[x.i0].date, d1: withMa[x.i1].date };
-        });
-      }, [withMa]);
+        if (hold != null) out.push({ i0: hold.i, i1: withMa.length - 1, f0: hold.f, f1: null, open: true });
+        return { pending: pend, trades: out.map(x => {
+          const p0 = x.f0.p, p1 = x.open ? withMa[x.i1].price : x.f1.p;
+          return { ...x, p0, p1, ret: (p1 / p0 - 1) * 100, d0: x.f0.d, d1: x.open ? withMa[x.i1].date : x.f1.d, s0: withMa[x.i0].date, s1: withMa[x.i1].date };
+        }) };
+      }, [withMa, arows]);
       const view = useMemo(() => withMa.filter(d => d.date >= cutoff), [withMa, cutoff]);
       const covered = rows[0].date <= cutoff;
       const n = view.length;
@@ -1310,9 +1329,9 @@
         for (const [code, label, short] of ASSETS) {
           const a = store[code];
           if (!a || !a.rows) continue;
-          const px = carryPrice(t, a.rows);
+          const px = carryPrice(t, a.rows), fills = nextOpenFills(rows.map(d => d.date), a.rows);
           PRESETS.forEach(([S, L], pk) => {
-            const sim = simulateTiming(t, mas[pk][0], mas[pk][1], px, t[0] + L * DAY);
+            const sim = simulateTiming(t, mas[pk][0], mas[pk][1], px, t[0] + L * DAY, fills);
             out.push({ code, label, short, pk, S, L, ...windowStatsTiming(sim, px, offG) });
           });
         }
@@ -1415,7 +1434,11 @@
       const vt = trades.filter(x => x.i1 >= off).map(x => {
         const clipped = x.i0 < off;
         const ret = clipped && firstPx ? (x.p1 / firstPx.price - 1) * 100 : x.ret;
-        return { ...x, a: Math.max(0, x.i0 - off), b: x.i1 - off, clipped, ret, fullRet: x.ret };
+        const a = Math.max(0, x.i0 - off), b = x.i1 - off;
+        // 圖上位置：成交日（訊號日的下一個交易日）與成交價；區間開始前已持有者從區間首日畫起，持有中者畫到最新一日
+        const xa = clipped ? fx(a) : Math.min(1, fxT(Date.parse(x.d0))), ya = clipped ? view[a].price : x.p0;
+        const xb = x.open ? fx(b) : Math.min(1, fxT(Date.parse(x.d1))), yb = x.open ? view[b].price : x.p1;
+        return { ...x, a, b, xa, ya, xb, yb, clipped, ret, fullRet: x.ret };
       });
       const closed = vt.filter(x => !x.open);
       const openT = vt.find(x => x.open) || null;
@@ -1432,7 +1455,7 @@
       } : null;
       const bh = (firstPx && last.price != null) ? (last.price / firstPx.price - 1) * 100 : null;
       const fmtP = v => (v >= 1000 ? Math.round(v).toLocaleString() : v.toFixed(2));
-      const adjNote = asset === 'TAIEX' ? '收盤價' : '還原收盤價（含股息）';
+      const adjNote = asset === 'TAIEX' ? '收盤價' : '還原收盤價（含股息）';   // 持有中帳面與買進持有用收盤；進出場用下一個交易日開盤
       const sgp = v => (v == null ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(1)}%`);
       const rcl = v => (v > 0 ? 'text-red-400' : v < 0 ? 'text-green-400' : 'text-gray-400');
       const tile = (label, value, sub, win = false) => (
@@ -1658,7 +1681,7 @@
                     const mag = Math.abs(x.ret);
                     const w = mag >= 15 ? 3.6 : mag >= 5 ? 2.8 : 2;
                     return (
-                      <line key={'tr' + k} x1={fx(x.a) * W} y1={HA * pctP(view[x.a].price) / 100} x2={fx(x.b) * W} y2={HA * pctP(view[x.b].price) / 100}
+                      <line key={'tr' + k} x1={x.xa * W} y1={HA * pctP(x.ya) / 100} x2={x.xb * W} y2={HA * pctP(x.yb) / 100}
                         stroke={col} strokeWidth={w} strokeLinecap="round" strokeDasharray={x.open ? '0.1 6' : '8 4'} vectorEffect="non-scaling-stroke" />
                     );
                   })}
@@ -1669,21 +1692,21 @@
                 {ps && vt.map((x, k) => {
                   const col = x.ret >= 0 ? UP : DN;
                   const label = `${x.ret >= 0 ? '+' : ''}${x.ret.toFixed(1)}%`;
-                  const t0 = pctP(view[x.a].price), t1 = pctP(view[x.b].price);
-                  const wide = fx(x.b) - fx(x.a) > 0.05;
+                  const t0 = pctP(x.ya), t1 = pctP(x.yb);
+                  const wide = x.xb - x.xa > 0.05;
                   const tri = (up, c, filled) => ({ width: 0, height: 0, borderLeft: '6px solid transparent', borderRight: '6px solid transparent',
                     ...(up ? { borderBottom: `10px solid ${c}` } : { borderTop: `10px solid ${c}` }), opacity: filled ? 1 : 0.9 });
                   return (
                     <React.Fragment key={'te' + k}>
                       {!x.clipped && (
-                        <div className="absolute pointer-events-none" title={`▲ 買進 ${x.d0}　收 ${fmtP(x.p0)}`}
-                          style={{ left: `${fx(x.a) * 100}%`, top: `${t0}%`, transform: 'translate(-50%, 5px)', ...tri(true, UP, true) }} />
+                        <div className="absolute pointer-events-none" title={`▲ 買進 ${x.d0} 開盤 ${fmtP(x.p0)}（${x.s0} 金叉）`}
+                          style={{ left: `${x.xa * 100}%`, top: `${t0}%`, transform: 'translate(-50%, 5px)', ...tri(true, UP, true) }} />
                       )}
-                      <div className="absolute pointer-events-none" title={x.open ? `持有中（最新收 ${fmtP(x.p1)}）` : `▼ 賣出 ${x.d1}　收 ${fmtP(x.p1)}`}
-                        style={{ left: `${fx(x.b) * 100}%`, top: `${t1}%`, transform: 'translate(-50%, calc(-100% - 5px))', ...tri(false, x.open ? '#9ca3af' : DN, !x.open) }} />
+                      <div className="absolute pointer-events-none" title={x.open ? `持有中（最新收 ${fmtP(x.p1)}）` : `▼ 賣出 ${x.d1} 開盤 ${fmtP(x.p1)}（${x.s1} 死叉）`}
+                        style={{ left: `${x.xb * 100}%`, top: `${t1}%`, transform: 'translate(-50%, calc(-100% - 5px))', ...tri(false, x.open ? '#9ca3af' : DN, !x.open) }} />
                       {vt.length <= 20 && wide && (
                         <span className="absolute pointer-events-none text-[10px] font-bold rounded px-1 whitespace-nowrap"
-                          style={{ left: `${(fx(x.a) + fx(x.b)) * 50}%`, top: `${(t0 + t1) / 2}%`, transform: 'translate(-50%,-150%)',
+                          style={{ left: `${(x.xa + x.xb) * 50}%`, top: `${(t0 + t1) / 2}%`, transform: 'translate(-50%,-150%)',
                             background: 'rgba(17,24,39,0.88)', border: `1px solid ${col}`, color: col }}>{label}</span>
                       )}
                     </React.Fragment>
@@ -1748,8 +1771,9 @@
             </>
           )}
           <p className="text-[11px] text-gray-500">
-            {openT ? <>目前持有中：{openT.d0} 進場，帳面 <span className={rcl(openT.ret)}>{sgp(openT.ret)}</span>（未平倉不計入統計）。</> : '目前空手。'}
-            {' '}統計為「賣出日落在此區間」的已平倉波段，以{assetLabel}{adjNote}計，未含手續費與稅；持股比重為盤後公布，實際進出約晚一個交易日。2021-11 之前持股比重為週資料，進出價有數日誤差。K 線依區間自動合併為日／週／月 K（紅漲綠跌）。
+            {openT ? <>目前持有中：{openT.d0} 進場，帳面 <span className={rcl(openT.ret)}>{sgp(openT.ret)}</span>（勝率等逐筆統計不計入，累計報酬已含）。</> : '目前空手。'}
+            {pending && <>{' '}<span className="text-yellow-400">{pending.date} 出現{pending.buy ? '金叉，下一個交易日開盤買進' : '死叉，下一個交易日開盤賣出'}。</span></>}
+            {' '}成交價：持股比重為盤後公布，一律在訊號日的下一個交易日以開盤價進出（{asset === 'TAIEX' ? '指數開盤' : '還原開盤價'}）；持有中的帳面以{adjNote}計。統計為「賣出訊號落在此區間」的已平倉波段，未含手續費與稅。2021-11 之前持股比重為週資料，進出價有數日誤差。K 線依區間自動合併為日／週／月 K（紅漲綠跌）。
           </p>
         </>
       );
