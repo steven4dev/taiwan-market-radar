@@ -2,12 +2,20 @@ name: 每日增量更新所有資料
 
 on:
   schedule:
-    # 台灣時間 19:00（UTC 11:00），週一至週五盤後執行
-    - cron: '0 11 * * 1-5'
+    # GitHub 排程常延後（整點尤其嚴重），所以避開整點並安排三個時段；腳本為增量更新，重複執行無害。
+    # 不要排在 19:00 之前：資料未齊就抓進來的列不會被覆寫（例如 volume=0）。
+    - cron: '17 11 * * 1-5'   # 台灣時間週一至週五 19:17，盤後主要更新
+    - cron: '47 14 * * 1-5'   # 台灣時間週一至週五 22:47，補融資等較晚公布的資料
+    - cron: '17 22 * * 1-5'   # 台灣時間週二至週六 06:17，備援並補美股（費半、ADR）
   workflow_dispatch:
 
 permissions:
   contents: write
+
+# 排程延後時可能擠在一起，一次只跑一個，避免 push 衝突
+concurrency:
+  group: update-data
+  cancel-in-progress: false
 
 jobs:
   update:
@@ -15,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          ref: main   # 抓最新的 main，避免排隊期間前一次已推過資料
 
       - name: Update all data files
         env:
